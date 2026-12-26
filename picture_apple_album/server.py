@@ -753,16 +753,24 @@ def _ck_asset_url_for(
     found = {
         r.get("recordName"): r
         for r in payload.get("records") or []
-        if isinstance(r, dict) and not r.get("serverErrorCode")
+        if isinstance(r, dict)
     }
     master = found.get(photo.get("master"))
-    if master is None:
+    if not master or master.get("serverErrorCode") == "NOT_FOUND":
         # The photo left the album: drop the manifest so the next render
         # lists the album again.
         with contextlib.suppress(OSError):
             (data_dir / f"manifest_{_safe_cache_key(token)}.json").unlink()
-        raise _PhotoRemoved("Could not resolve a signed URL for the picked photo.")
-    rendition = _ck_rendition(found.get(guid), master, cell if bigger else None)
+        # An incomplete response warrants a refresh but does not confirm removal.
+        if master:
+            raise _PhotoRemoved("Could not resolve a signed URL for the picked photo.")
+        return None
+    if master.get("serverErrorCode"):
+        return None
+    asset = found.get(guid)
+    if asset and asset.get("serverErrorCode"):
+        asset = None
+    rendition = _ck_rendition(asset, master, cell if bigger else None)
     if rendition is None:
         return None
     _write_cache(cache_path, {"url": rendition["url"], "url_expires": rendition["url_expires"]})

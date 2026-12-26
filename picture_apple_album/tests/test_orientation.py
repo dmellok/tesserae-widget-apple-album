@@ -383,15 +383,20 @@ def test_split_keeps_cached_mate_even_if_upgrade_stalls_or_workers_are_busy(tmp_
         assert lookup.call_count == (2 if workers else 1)
 
 
-def test_split_drops_removed_survivor_despite_valid_pane_link(tmp_path) -> None:
+def test_split_only_discards_cached_survivor_on_confirmed_removal(tmp_path) -> None:
     server = _load_server()
     small = _photo("P2", 450, 600)
     expired = {**MIXED[1], "url_expires": 0}
-    for photos in ([expired, small], [small, expired]):
-        _seed(server, tmp_path, photos)
-        with (
-            patch.object(server.random, "choice", side_effect=lambda pool: pool[0]),
-            patch.object(server, "_ck_call", return_value=(200, {"records": []})),
-        ):
-            out = _fetch(server, tmp_path, {"orientation": "splitview"}, **WIDE)
-        assert out["url"] is None and "signed URL" in out["error"]
+    for code in ("NOT_FOUND", "SERVICE_UNAVAILABLE", None):
+        records = [{"recordName": small["master"], "serverErrorCode": code}] if code else []
+        for photos in ([expired, small], [small, expired]):
+            _seed(server, tmp_path, photos)
+            with (
+                patch.object(server.random, "choice", side_effect=lambda pool: pool[0]),
+                patch.object(server, "_ck_call", return_value=(200, {"records": records})),
+            ):
+                out = _fetch(server, tmp_path, {"orientation": "splitview"}, **WIDE)
+            if code == "NOT_FOUND":
+                assert out["url"] is None and "signed URL" in out["error"]
+            else:
+                assert out["url"] == small["url"] and out["guid"] == small["guid"]
