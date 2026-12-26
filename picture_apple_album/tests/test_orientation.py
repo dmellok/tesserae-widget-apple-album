@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import threading
 import time
 from pathlib import Path
 from unittest.mock import patch
@@ -308,7 +309,59 @@ def test_split_discards_duplicates_and_expired_links(tmp_path) -> None:
     server = _load_server()
     _seed(server, tmp_path, [MIXED[1], _photo("P2", 1200, 1600)])
     with patch.object(server.random, "choice", side_effect=lambda pool: pool[0]):
-        for result in (None, MIXED[1]["url"], server.AlbumError("gone")):
-            with patch.object(server, "_ck_asset_url_for", side_effect=[MIXED[1]["url"], result]):
+        for result in (None, MIXED[1]["url"], server.AlbumError("gone"), TimeoutError()):
+            for retry in ("full", TimeoutError()):
+                with patch.object(
+                    server, "_ck_asset_url_for", side_effect=[MIXED[1]["url"], result, retry]
+                ) as resolve:
+                    out = _fetch(server, tmp_path, {"orientation": "splitview"}, **WIDE)
+                assert resolve.call_args.args[-1] == (800, 480)
+                assert out["url"] == ("full" if retry == "full" else MIXED[1]["url"])
+                assert "pair_mate_url" not in out
+
+
+def test_split_uses_surviving_photo_and_its_caption(tmp_path) -> None:
+    server = _load_server()
+    mate = {**_photo("P2", 1200, 1600), "dateCreated": "2025-01-01"}
+    _seed(server, tmp_path, [MIXED[1], mate])
+    with patch.object(server.random, "choice", side_effect=lambda pool: pool[0]):
+        for result in (None, server.AlbumError("removed"), TimeoutError()):
+            with patch.object(server, "_ck_asset_url_for", side_effect=[result, mate["url"]]) as resolve:
                 out = _fetch(server, tmp_path, {"orientation": "splitview"}, **WIDE)
-            assert out["url"] == MIXED[1]["url"] and "pair_mate_url" not in out
+            assert resolve.call_args.args[-1] == (800, 480)
+            assert out["url"] == mate["url"] and "pair_mate_url" not in out
+            assert out["guid"] == mate["guid"] and out["date"] == mate["dateCreated"]
+
+
+def test_split_bounds_wait_and_workers_during_a_stalled_read(tmp_path) -> None:
+    server = _load_server()
+    server.MATE_WAIT_S = 0.1
+    server.MATE_WORKERS = 1
+    release = threading.Event()
+    started = threading.Event()
+
+    def stalled_read():
+        started.set()
+        release.wait(3)
+        raise TimeoutError
+
+    with (
+        patch.object(server.random, "choice", side_effect=lambda pool: pool[0]),
+        patch("urllib.request.urlopen") as lookup,
+    ):
+        lookup.return_value.__enter__.return_value.read.side_effect = stalled_read
+        try:
+            for guid in ("P2", "P3"):
+                _seed(server, tmp_path, [MIXED[1], {**_photo(guid, 600, 800), "url_expires": 0}])
+                start = time.monotonic()
+                out = server.fetch(
+                    {"album": LINK, "orientation": "splitview"},
+                    {},
+                    ctx={"data_dir": str(tmp_path), **WIDE},
+                )
+                assert time.monotonic() - start < 1
+                assert started.is_set()
+                assert out["url"] == MIXED[1]["url"] and "pair_mate_url" not in out
+            assert lookup.call_count == 1
+        finally:
+            release.set()

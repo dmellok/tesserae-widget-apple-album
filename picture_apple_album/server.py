@@ -58,6 +58,8 @@ BASE62 = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
 FALLBACK_PARTITION = 1
 HTTP_TIMEOUT_S = 15
 # Limit the extra work for a second photo, including token refreshes.
+MATE_WAIT_S = 2.0
+MATE_WORKERS = 4
 _MATE_DEADLINE: contextvars.ContextVar[float | None] = contextvars.ContextVar(
     "apple_album_mate_deadline", default=None
 )
@@ -899,7 +901,7 @@ def fetch(
         return _asset_url_for(manifest["base"], token, asset, data_dir, target)
 
     cell = _cell_size(ctx)
-    mate = None
+    mate = size = None
     if orientation == "splitview" and mode == "random" and pinned_photo is None:
         size = _frame_size(ctx)
         if size and (mate := _split_mate(filtered, photo, size)) is not None:
@@ -910,27 +912,46 @@ def fetch(
             edge = math.ceil((axis - min(gap, axis / 2)) / 2)
             cell = (edge, h) if layout == "row" else (w, edge)
 
+    url = None
+    error = "Could not resolve a signed URL for the picked photo."
     try:
         url = asset_url(photo, cell)
     except AlbumError as err:
-        return {"error": str(err)[:200], "url": None}
+        error = str(err)
     except Exception as err:
-        return {"error": f"{type(err).__name__}: {err}"[:200], "url": None}
-    if not url:
-        return {"error": "Could not resolve a signed URL for the picked photo.", "url": None}
+        error = f"{type(err).__name__}: {err}"
 
     pair = {}
-    if mate:
-        # A failed optional lookup must leave the first photo usable.
-        deadline = _MATE_DEADLINE.set(time.monotonic() + 2)
-        try:
-            mate_url = asset_url(mate, cell)
-        except Exception:
-            mate_url = None
-        finally:
-            _MATE_DEADLINE.reset(deadline)
-        if mate_url and mate_url != url:
-            pair = {"pair_layout": layout, "pair_gap": gap, "pair_mate_url": mate_url}
+    if mate and size:
+        # Reserve part of the same budget for a full-size rendition if the
+        # second pane stalls. A socket timeout alone cannot bound slow reads.
+        deadline = time.monotonic() + MATE_WAIT_S
+
+        def optional_url(asset: dict[str, Any], target: tuple[int, int], until: float) -> str | None:
+            result = []
+            key = f"split:{_safe_cache_key(token)}:{asset.get('guid')}"
+            limit = _MATE_DEADLINE.set(until)
+            try:
+                finished = _time_boxed(
+                    key, lambda: result.append(asset_url(asset, target)),
+                    wait=max(0, until - time.monotonic()), max_pending=MATE_WORKERS,
+                )
+                return result[0] if finished else None
+            finally:
+                _MATE_DEADLINE.reset(limit)
+
+        if not url:
+            url = optional_url(mate, size, deadline)
+            photo = mate
+        else:
+            mate_url = optional_url(mate, cell, deadline - MATE_WAIT_S / 5)
+            if mate_url and mate_url != url:
+                pair = {"pair_layout": layout, "pair_gap": gap, "pair_mate_url": mate_url}
+            else:
+                url = optional_url(photo, size, deadline) or url
+
+    if not url:
+        return {"error": error[:200], "url": None}
 
     return {
         "url": url,
@@ -955,7 +976,9 @@ _LINEUP_BUSY: set[str] = set()
 _LINEUP_LOCK = threading.Lock()
 
 
-def _time_boxed(key: str, work: Any, wait: float | None = None) -> bool:
+def _time_boxed(
+    key: str, work: Any, wait: float | None = None, *, max_pending: int | None = None
+) -> bool:
     """Run ``work()`` in the background and wait up to ``wait`` seconds (default
     LINEUP_WAIT_S) for it. True when it finished without raising. One run per
     ``key`` at a time: a second caller does not start another request."""
@@ -974,14 +997,18 @@ def _time_boxed(key: str, work: Any, wait: float | None = None) -> bool:
             done.set()
 
     with _LINEUP_LOCK:
-        if key in _LINEUP_BUSY:
+        if key in _LINEUP_BUSY or (max_pending is not None and len(_LINEUP_BUSY) >= max_pending):
             return False
         _LINEUP_BUSY.add(key)
     # Run in a copy of this call's context, so the host's network allowlist
     # for the widget applies in the worker as it does here.
-    threading.Thread(target=contextvars.copy_context().run, args=(run,), daemon=True).start()
-    done.wait(LINEUP_WAIT_S if wait is None else wait)
-    return bool(ok)
+    try:
+        threading.Thread(target=contextvars.copy_context().run, args=(run,), daemon=True).start()
+    except RuntimeError:
+        with _LINEUP_LOCK:
+            _LINEUP_BUSY.discard(key)
+        return False
+    return done.wait(LINEUP_WAIT_S if wait is None else wait) and bool(ok)
 
 
 def _lineup_listing(
