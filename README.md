@@ -23,6 +23,19 @@ The photo list is cached for 6 hours, so new photos show up within that time.
 
 The orientation filter defaults to **Any**. With **Auto**, when the dashboard is on both portrait and landscape frames, each frame gets photos the shape of the cell on that frame (plus square ones), and otherwise any photo shows. **Match the frame** always does this. If the album has no photo of that shape, the whole album is used. On the Lineups page each frame lists only the photos it is shown. Auto needs a Tesserae server newer than 0.514.0; on 0.514.0 and older it behaves as Any.
 
+**Split view** under **Orientation filter** keeps the random draw from the
+whole album. In a wide cell a portrait can be paired with a different
+portrait side by side; in a tall cell two landscapes stack. A square or
+matching photo, a square cell or a draw with no suitable partner shows
+one photo. Sequential mode and photos pinned in Lineups always stay single.
+
+Under **More options**, **Gap between pair** sets the space in pixels
+(0 to 100, default 2; at most half the cell along the split). Set it to 0
+for no gap. **Divider colour** can be Background, White or Black.
+Each pane uses the chosen scale, including **Fit with blurred background**.
+The caption describes the first photo. If one photo fails to load, the
+other takes the whole cell.
+
 On the Lineups page the widget lists the album's photos (from the cached list, with small previews), so the arrows step through them and *Show chosen* pins one through the **Pinned photo** option; a pinned photo never moves the sequential position. The widget declares `"lineups": {"pin_option": "pinned_asset", "noun": "photos", "draw": true}`. For CloudKit albums a preview is left out once Apple's 15-minute link has run out.
 
 ## Install
@@ -40,6 +53,12 @@ The tests run against a checkout of Tesserae `main`: copy `picture_apple_album` 
 ```sh
 APPLE_ALBUM_LIVE_TOKEN='https://photos.icloud.com/shared/album/<token>/' python -m pytest plugins/picture_apple_album/tests -k live
 ```
+
+To check Split view in the dashboard editor, set **Selection** to **Random**
+and try a portrait-only album with two different photos in an 800 × 480
+cell, then a landscape-only album in a 480 × 800 cell. Try a zero gap,
+then a white or black divider and the blurred scale. Pin one photo in
+Lineups and check it fills the cell on its own.
 
 ## License
 

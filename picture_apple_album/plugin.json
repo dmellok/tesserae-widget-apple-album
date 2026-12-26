@@ -1,7 +1,7 @@
 {
   "tesserae_compat": "1.x",
   "name": "Picture, Apple Shared Album",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "kind": "widget",
   "description": "Rotates through photos in a public iCloud Shared Album, full bleed. Turn on the album's public link in Photos, then paste the link (https://photos.icloud.com/shared/album/…, https://share.icloud.com/photos/…, or the older https://www.icloud.com/sharedalbum/#…) or just its token. Videos are skipped. NOTE: uses Apple's undocumented shared-album endpoints (the iCloud Photos web app's anonymous CloudKit calls, and the older sharedstreams API).",
   "icon": "ph-cloud-arrow-down",
@@ -26,9 +26,10 @@
         { "value": "any",       "label": "Any" },
         { "value": "portrait",  "label": "Portrait" },
         { "value": "landscape", "label": "Landscape" },
-        { "value": "square",    "label": "Square" }
+        { "value": "square",    "label": "Square" },
+        { "value": "splitview", "label": "Split view" }
       ],
-      "help": "Auto shows photos the shape of this cell on each frame when the dashboard is on both portrait and landscape frames, and any photo otherwise. Match the frame always does this, so a portrait cell on a landscape frame shows portrait photos. Both keep square photos, and show the whole album when it has no photo of that shape. Portrait, Landscape and Square show only photos of that shape."
+      "help": "Auto shows photos the shape of this cell on each frame when the dashboard is on both portrait and landscape frames, and any photo otherwise. Match the frame always does this, so a portrait cell on a landscape frame shows portrait photos. Both keep square photos, and show the whole album when it has no photo of that shape. Portrait, Landscape and Square show only photos of that shape. Split view pairs two portraits in a wide cell or two landscapes in a tall cell when the first photo is the opposite shape and a second is available. Sequential and pinned photos stay single."
     },
     {
       "name": "mode",
@@ -39,6 +40,32 @@
         { "value": "random",     "label": "Random each render" },
         { "value": "sequential", "label": "Sequential (rotates one per render)" }
       ]
+    },
+    {
+      "name": "pair_gap",
+      "placeholder": "2",
+      "type": "number",
+      "label": "Gap between pair",
+      "default": 2,
+      "advanced": true,
+      "help": "Space between the two photos, in pixels. Set to 0 for no gap.",
+      "min": 0,
+      "max": 100,
+      "show_if": {"orientation": "splitview"}
+    },
+    {
+      "name": "pair_divider",
+      "type": "select",
+      "label": "Divider colour",
+      "default": "background",
+      "advanced": true,
+      "choices": [
+        {"value": "background", "label": "Background"},
+        {"value": "white", "label": "White"},
+        {"value": "black", "label": "Black"}
+      ],
+      "help": "Colour of the gap between the two photos.",
+      "show_if": {"orientation": "splitview"}
     },
     {
       "name": "scale",

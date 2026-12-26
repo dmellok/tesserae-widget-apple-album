@@ -40,6 +40,7 @@ import contextlib
 import contextvars
 import hashlib
 import json
+import math
 import random
 import re
 import threading
@@ -56,6 +57,10 @@ BASE62 = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
 # answers with a 330 redirect to the right host from here.
 FALLBACK_PARTITION = 1
 HTTP_TIMEOUT_S = 15
+# Limit the extra work for a second photo, including token refreshes.
+_MATE_DEADLINE: contextvars.ContextVar[float | None] = contextvars.ContextVar(
+    "apple_album_mate_deadline", default=None
+)
 MANIFEST_TTL_S = 6 * 3600
 ASSET_TTL_S = 50 * 60
 USER_AGENT = (
@@ -178,8 +183,13 @@ def _post_json(url: str, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         headers=REQ_HEADERS,
         method="POST",
     )
+    timeout = HTTP_TIMEOUT_S
+    if (deadline := _MATE_DEADLINE.get()) is not None:
+        timeout = deadline - time.monotonic()
+        if timeout <= 0:
+            raise TimeoutError("Second photo lookup timed out.")
     try:
-        with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT_S) as resp:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
             raw = resp.read().decode("utf-8")
             return resp.status, json.loads(raw)
     except urllib.error.HTTPError as err:
@@ -326,13 +336,13 @@ def _covers(width: int, height: int, cell: tuple[int, int]) -> bool:
     return max(cell[0] / width, cell[1] / height) <= 1.02
 
 
-def _cell_size(ctx: dict[str, Any]) -> tuple[int, int] | None:
+def _cell_size(ctx: dict[str, Any], prefix: str = "cell") -> tuple[int, int] | None:
     """The size of the cell being drawn, when the host says (Tesserae passes
     ``cell_w`` / ``cell_h``); None keeps the old choice of size."""
     try:
-        w = int(ctx.get("cell_w") or 0)
-        h = int(ctx.get("cell_h") or 0)
-    except (TypeError, ValueError):
+        w = int(ctx.get(f"{prefix}_w") or 0)
+        h = int(ctx.get(f"{prefix}_h") or 0)
+    except (TypeError, ValueError, OverflowError):
         return None
     return (w, h) if w > 0 and h > 0 else None
 
@@ -749,9 +759,12 @@ def _ck_asset_url_for(
 
 
 def _orientation_of(p: dict[str, Any]) -> str:
-    w = int(p.get("width") or 0)
-    h = int(p.get("height") or 0)
-    if w == 0 or h == 0:
+    try:
+        w = int(p.get("width") or 0)
+        h = int(p.get("height") or 0)
+    except (TypeError, ValueError, OverflowError):
+        return "any"
+    if w <= 0 or h <= 0:
         return "any"
     ratio = w / h
     if abs(ratio - 1.0) <= 0.05:
@@ -762,27 +775,15 @@ def _orientation_of(p: dict[str, Any]) -> str:
 def _filter_orientation(photos: list[dict[str, Any]], wanted: str) -> list[dict[str, Any]]:
     # Auto and Match the frame depend on the frame, so lists that are not per
     # frame (Lineups) treat them as Any; fetch narrows them per render.
-    if wanted in ("any", "auto", "frame"):
+    if wanted in ("any", "auto", "frame", "splitview"):
         return photos
     return [p for p in photos if _orientation_of(p) == wanted]
 
 
-def _cell_shape(ctx: dict[str, Any]) -> str | None:
-    """``landscape`` or ``portrait`` for the cell being drawn (``cell_w`` /
-    ``cell_h``, else ``panel_w`` / ``panel_h``); None when square or unknown."""
+def _frame_size(ctx: dict[str, Any]) -> tuple[int, int] | None:
+    """Cell size, falling back to the panel on older hosts."""
 
-    def size(wk: str, hk: str) -> tuple[int, int]:
-        try:
-            return int(ctx.get(wk) or 0), int(ctx.get(hk) or 0)
-        except (TypeError, ValueError):
-            return 0, 0
-
-    w, h = size("cell_w", "cell_h")
-    if w <= 0 or h <= 0:
-        w, h = size("panel_w", "panel_h")
-    if w <= 0 or h <= 0 or w == h:
-        return None
-    return "landscape" if w > h else "portrait"
+    return _cell_size(ctx) or _cell_size(ctx, "panel")
 
 
 def _frame_shape(orientation: str, ctx: dict[str, Any]) -> str | None:
@@ -795,12 +796,39 @@ def _frame_shape(orientation: str, ctx: dict[str, Any]) -> str | None:
             return None
     elif orientation != "frame":
         return None
-    return _cell_shape(ctx)
+    size = _frame_size(ctx)
+    if not size or size[0] == size[1]:
+        return None
+    return "landscape" if size[0] > size[1] else "portrait"
 
 
 def _match_frame(photos: list[dict[str, Any]], shape: str) -> list[dict[str, Any]]:
     """Photos of the frame's shape plus square ones; all of them when none fit."""
     return [p for p in photos if _orientation_of(p) in (shape, "square")] or photos
+
+
+def _split_mate(
+    photos: list[dict[str, Any]], first: dict[str, Any], size: tuple[int, int]
+) -> dict[str, Any] | None:
+    """Draw a distinct mate from this album only for opposite shapes."""
+    frame = _orientation_of({"width": size[0], "height": size[1]})
+    shape = _orientation_of(first)
+    if (frame, shape) not in (("landscape", "portrait"), ("portrait", "landscape")):
+        return None
+    mates = [
+        p for p in photos
+        if p.get("guid") and p["guid"] != first.get("guid")
+        and (not first.get("master") or p.get("master") != first["master"])
+        and _orientation_of(p) == shape
+    ]
+    return random.choice(mates) if mates else None
+
+
+def _pair_gap(value: Any) -> float:
+    try:
+        return min(100, max(0, float(2 if value is None else value)))
+    except (TypeError, ValueError, OverflowError):
+        return 0
 
 
 # ----- plugin contract ----------------------------------------------
@@ -852,7 +880,7 @@ def fetch(
     elif mode == "sequential":
         # One position per set of photos: each frame shape keeps its own.
         seq = f"frame_{shape}" if shape else orientation
-        suffix = f"_{seq}" if seq not in ("any", "auto", "frame") else ""
+        suffix = f"_{seq}" if seq not in ("any", "auto", "frame", "splitview") else ""
         idx_file = data_dir / f".seq_idx_{_safe_cache_key(token)}{suffix}"
         try:
             current = int(idx_file.read_text(encoding="utf-8"))
@@ -865,22 +893,49 @@ def fetch(
     else:
         photo = random.choice(filtered)
 
+    def asset_url(asset: dict[str, Any], target: tuple[int, int] | None) -> str | None:
+        if manifest.get("system") == CLOUDKIT:
+            return _ck_asset_url_for(token, asset, data_dir, target)
+        return _asset_url_for(manifest["base"], token, asset, data_dir, target)
+
     cell = _cell_size(ctx)
-    if manifest.get("system") == CLOUDKIT:
-        try:
-            url = _ck_asset_url_for(token, photo, data_dir, cell)
-        except AlbumError as err:
-            return {"error": str(err)[:200], "url": None}
-        except Exception as err:
-            return {"error": f"{type(err).__name__}: {err}"[:200], "url": None}
-    else:
-        url = _asset_url_for(manifest["base"], token, photo, data_dir, cell)
+    mate = None
+    if orientation == "splitview" and mode == "random" and pinned_photo is None:
+        size = _frame_size(ctx)
+        if size and (mate := _split_mate(filtered, photo, size)) is not None:
+            w, h = size
+            layout = "row" if w > h else "column"
+            gap = _pair_gap(options.get("pair_gap"))
+            axis = max(w, h)
+            edge = math.ceil((axis - min(gap, axis / 2)) / 2)
+            cell = (edge, h) if layout == "row" else (w, edge)
+
+    try:
+        url = asset_url(photo, cell)
+    except AlbumError as err:
+        return {"error": str(err)[:200], "url": None}
+    except Exception as err:
+        return {"error": f"{type(err).__name__}: {err}"[:200], "url": None}
     if not url:
         return {"error": "Could not resolve a signed URL for the picked photo.", "url": None}
+
+    pair = {}
+    if mate:
+        # A failed optional lookup must leave the first photo usable.
+        deadline = _MATE_DEADLINE.set(time.monotonic() + 2)
+        try:
+            mate_url = asset_url(mate, cell)
+        except Exception:
+            mate_url = None
+        finally:
+            _MATE_DEADLINE.reset(deadline)
+        if mate_url and mate_url != url:
+            pair = {"pair_layout": layout, "pair_gap": gap, "pair_mate_url": mate_url}
 
     return {
         "url": url,
         "guid": photo.get("guid"),
+        **pair,
         "date": photo.get("dateCreated"),
         "stream": manifest.get("stream"),
         "owner": manifest.get("owner"),
