@@ -355,6 +355,8 @@ def _asset_url_for(
     photo: dict[str, Any],
     data_dir: Path,
     cell: tuple[int, int] | None = None,
+    *,
+    cached_only: bool = False,
 ) -> str | None:
     """Resolve the signed URL for a photo's derivative: the smallest one that
     covers ``cell``, or the largest when no cell size is known or none covers
@@ -377,6 +379,8 @@ def _asset_url_for(
     cached = _read_cache(cache_path, ASSET_TTL_S)
     if cached and cached.get("url"):
         return str(cached["url"])
+    if cached_only:
+        return None
 
     status, body = _post_json(base + "webasseturls", {"photoGuids": [guid]})
     if status >= 400:
@@ -712,6 +716,8 @@ def _ck_asset_url_for(
     photo: dict[str, Any],
     data_dir: Path,
     cell: tuple[int, int] | None = None,
+    *,
+    cached_only: bool = False,
 ) -> str | None:
     """A download URL for a manifest photo that is good for a couple more
     minutes: the one from the manifest while it lasts, then a fresh one
@@ -734,6 +740,8 @@ def _ck_asset_url_for(
     cached = _read_cache(cache_path, ASSET_TTL_S)
     if cached and cached.get("url") and float(cached.get("url_expires") or 0) > deadline:
         return str(cached["url"])
+    if cached_only:
+        return None
     names = [guid] + ([photo["master"]] if photo.get("master") and photo["master"] != guid else [])
     _, payload = _ck_call(
         token, data_dir, "records/lookup", {"records": [{"recordName": n} for n in names]}
@@ -895,10 +903,14 @@ def fetch(
     else:
         photo = random.choice(filtered)
 
-    def asset_url(asset: dict[str, Any], target: tuple[int, int] | None) -> str | None:
+    def asset_url(
+        asset: dict[str, Any], target: tuple[int, int] | None, *, cached_only: bool = False
+    ) -> str | None:
         if manifest.get("system") == CLOUDKIT:
-            return _ck_asset_url_for(token, asset, data_dir, target)
-        return _asset_url_for(manifest["base"], token, asset, data_dir, target)
+            return _ck_asset_url_for(token, asset, data_dir, target, cached_only=cached_only)
+        return _asset_url_for(
+            manifest["base"], token, asset, data_dir, target, cached_only=cached_only
+        )
 
     cell = _cell_size(ctx)
     mate = size = None
@@ -927,7 +939,14 @@ def fetch(
         # second pane stalls. A socket timeout alone cannot bound slow reads.
         deadline = time.monotonic() + MATE_WAIT_S
 
+        def cached_url(asset: dict[str, Any], target: tuple[int, int]) -> str | None:
+            with contextlib.suppress(Exception):
+                return asset_url(asset, target, cached_only=True)
+            return None
+
         def optional_url(asset: dict[str, Any], target: tuple[int, int], until: float) -> str | None:
+            if cached := cached_url(asset, target):
+                return cached
             result = []
             key = f"split:{_safe_cache_key(token)}:{asset.get('guid')}"
             limit = _MATE_DEADLINE.set(until)
@@ -941,7 +960,8 @@ def fetch(
                 _MATE_DEADLINE.reset(limit)
 
         if not url:
-            url = optional_url(mate, size, deadline)
+            # Keep a valid smaller link if upgrading the survivor needs Apple.
+            url = optional_url(mate, size, deadline) or cached_url(mate, cell)
             photo = mate
         else:
             mate_url = optional_url(mate, cell, deadline - MATE_WAIT_S / 5)

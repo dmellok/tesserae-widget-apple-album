@@ -277,7 +277,7 @@ def test_split_legacy_album_requests_one_signed_url_per_pane(tmp_path) -> None:
     manifest = {"base": "https://example.invalid/", "photos": photos}
     with (
         patch.object(server, "_load_manifest", return_value=manifest),
-        patch.object(server, "_asset_url_for", side_effect=lambda *a: a[2]["url"]) as resolve,
+        patch.object(server, "_asset_url_for", side_effect=lambda *a, **kw: a[2]["url"]) as resolve,
     ):
         for ctx, gap, target in [
             (WIDE, 0, (400, 480)),
@@ -312,7 +312,7 @@ def test_split_discards_duplicates_and_expired_links(tmp_path) -> None:
         for result in (None, MIXED[1]["url"], server.AlbumError("gone"), TimeoutError()):
             for retry in ("full", TimeoutError()):
                 with patch.object(
-                    server, "_ck_asset_url_for", side_effect=[MIXED[1]["url"], result, retry]
+                    server, "_ck_asset_url_for", side_effect=[MIXED[1]["url"], None, result, None, retry]
                 ) as resolve:
                     out = _fetch(server, tmp_path, {"orientation": "splitview"}, **WIDE)
                 assert resolve.call_args.args[-1] == (800, 480)
@@ -365,3 +365,19 @@ def test_split_bounds_wait_and_workers_during_a_stalled_read(tmp_path) -> None:
             assert lookup.call_count == 1
         finally:
             release.set()
+
+
+def test_split_keeps_cached_mate_even_if_upgrade_stalls_or_workers_are_busy(tmp_path) -> None:
+    server = _load_server()
+    first = {**MIXED[1], "url_expires": 0}
+    for width, height, workers in [(450, 600, 4), (450, 600, 0), (1200, 1600, 0)]:
+        mate = _photo("P2", width, height)
+        server.MATE_WORKERS = workers
+        _seed(server, tmp_path, [first, mate])
+        with (
+            patch.object(server.random, "choice", side_effect=lambda pool: pool[0]),
+            patch.object(server, "_ck_call", side_effect=TimeoutError) as lookup,
+        ):
+            out = _fetch(server, tmp_path, {"orientation": "splitview"}, **WIDE)
+        assert out["url"] == mate["url"] and out["guid"] == mate["guid"]
+        assert lookup.call_count == (2 if workers else 1)
