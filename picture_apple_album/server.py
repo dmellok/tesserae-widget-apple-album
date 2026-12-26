@@ -460,6 +460,10 @@ class AlbumError(RuntimeError):
     widget (shown as-is in the cell)."""
 
 
+class _PhotoRemoved(AlbumError):
+    """A missing CloudKit master invalidates even previously signed links."""
+
+
 class AlbumNotFoundError(AlbumError):
     pass
 
@@ -757,7 +761,7 @@ def _ck_asset_url_for(
         # lists the album again.
         with contextlib.suppress(OSError):
             (data_dir / f"manifest_{_safe_cache_key(token)}.json").unlink()
-        return None
+        raise _PhotoRemoved("Could not resolve a signed URL for the picked photo.")
     rendition = _ck_rendition(found.get(guid), master, cell if bigger else None)
     if rendition is None:
         return None
@@ -944,31 +948,40 @@ def fetch(
                 return asset_url(asset, target, cached_only=True)
             return None
 
-        def optional_url(asset: dict[str, Any], target: tuple[int, int], until: float) -> str | None:
+        def optional_url(
+            asset: dict[str, Any], target: tuple[int, int], until: float, fallback: str | None = None
+        ) -> str | None:
             if cached := cached_url(asset, target):
                 return cached
             result = []
+
+            def resolve() -> None:
+                try:
+                    result.append(asset_url(asset, target) or fallback)
+                except _PhotoRemoved:
+                    result.append(None)
+
             key = f"split:{_safe_cache_key(token)}:{asset.get('guid')}"
             limit = _MATE_DEADLINE.set(until)
             try:
                 finished = _time_boxed(
-                    key, lambda: result.append(asset_url(asset, target)),
+                    key, resolve,
                     wait=max(0, until - time.monotonic()), max_pending=MATE_WORKERS,
                 )
-                return result[0] if finished else None
+                return result[0] if finished else fallback
             finally:
                 _MATE_DEADLINE.reset(limit)
 
         if not url:
             # Keep a valid smaller link if upgrading the survivor needs Apple.
-            url = optional_url(mate, size, deadline) or cached_url(mate, cell)
+            url = optional_url(mate, size, deadline, cached_url(mate, cell))
             photo = mate
         else:
             mate_url = optional_url(mate, cell, deadline - MATE_WAIT_S / 5)
             if mate_url and mate_url != url:
                 pair = {"pair_layout": layout, "pair_gap": gap, "pair_mate_url": mate_url}
             else:
-                url = optional_url(photo, size, deadline) or url
+                url = optional_url(photo, size, deadline, url)
 
     if not url:
         return {"error": error[:200], "url": None}
