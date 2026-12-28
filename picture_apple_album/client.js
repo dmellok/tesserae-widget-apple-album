@@ -1,6 +1,4 @@
-// picture_apple_album, Spectra full-bleed image. Renders one signed
-// Apple Photos shared-album asset in the cell. No overlay; the
-// stream's vibe is the whole point.
+// picture_apple_album, one signed photo or a pair from an Apple Shared Album.
 //
 // The Scale option maps onto object-fit, like the other picture widgets.
 // The shared .is-bleed rule defaults the <img> to cover, so every mode
@@ -20,6 +18,12 @@ const OBJECT_FIT = {
   stretch: "fill",
   blurred: "contain",
 };
+
+const DIVIDER_COLOURS = new Map([
+  ["background", "var(--surface-sunken)"],
+  ["white", "#fff"],
+  ["black", "#000"],
+]);
 
 function fmtDate(iso) {
   if (typeof iso !== "string" || !iso) return "";
@@ -61,17 +65,68 @@ export default function render(shadow, ctx) {
     if (data.count) captionBits.push(`${data.count} photos`);
   }
 
-  const src = escapeHtml(data.url);
-  const backdrop = scale === "blurred"
-    ? `<img src="${src}" alt="" aria-hidden="true" style="position:absolute;inset:0;width:100%;height:100%;object-fit:cover;filter:blur(18px);transform:scale(1.1);">`
-    : "";
+  const paired = ["row", "column"].includes(data.pair_layout) && data.pair_mate_url;
+  const row = data.pair_layout !== "column";
+  const gap = Math.min(100, Math.max(0, Number(data.pair_gap ?? opts.pair_gap ?? 2) || 0));
+  const divider = DIVIDER_COLOURS.get(opts.pair_divider) ?? DIVIDER_COLOURS.get("background");
+  const tile = (url) => {
+    const src = escapeHtml(url);
+    return `<div class="aa-tile">
+      ${scale === "blurred" ? `<img class="aa-backdrop" src="${src}" alt="" aria-hidden="true" style="object-fit:cover;filter:blur(18px);transform:scale(1.1);">` : ""}
+      <img class="aa-photo" src="${src}" alt="" style="object-fit:${objectFit};">
+    </div>`;
+  };
+
   shadow.innerHTML = `
     ${css}
+    <style>
+      .aa-tiles { position: absolute; inset: 0; display: flex; flex-direction: ${row ? "row" : "column"}; }
+      .aa-tiles:has(.aa-tile + .aa-tile) {
+        --pair-gap: min(calc(${gap}px / var(--c-zoom, 1)), 50%);
+        gap: var(--pair-gap);
+      }
+      .aa-tiles:has(.aa-tile + .aa-tile)::after {
+        content: "";
+        position: absolute;
+        inset: 0;
+        margin: auto;
+        width: ${row ? "var(--pair-gap)" : "100%"};
+        height: ${row ? "100%" : "var(--pair-gap)"};
+        background: ${divider};
+        pointer-events: none;
+      }
+      .aa-tile { position: relative; flex: 1; min-width: 0; min-height: 0; overflow: hidden; }
+      .aa-photo { position: relative; width: 100%; height: 100%; display: block; }
+      .aa-backdrop {
+        position: absolute; inset: 0; width: 100%; height: 100%;
+      }
+    </style>
     <div class="w is-bleed" data-widget="picture_apple_album" data-scale="${scale}" style="overflow:hidden;">
-      ${backdrop}
-      <img src="${src}" alt="" style="position:relative;object-fit:${objectFit};">
+      <div class="aa-tiles">
+        ${tile(data.url)}
+        ${paired ? tile(data.pair_mate_url) : ""}
+      </div>
       ${captionBits.length
         ? `<div class="img-overlay"><span class="sub">${escapeHtml(captionBits.join(" · "))}</span></div>`
         : ""}
     </div>`;
+
+  if (paired) {
+    const tiles = shadow.querySelector(".aa-tiles");
+    const primary = tiles.firstElementChild;
+    const caption = shadow.querySelector(".img-overlay");
+    for (const failed of [...tiles.children]) {
+      const photo = failed.querySelector(".aa-photo");
+      const removeFailed = () => {
+        if (!shadow.contains(failed)) return;
+        failed.remove();
+        if (failed === primary) caption?.remove();
+        if (!tiles.childElementCount) {
+          tiles.outerHTML = '<div class="bleed-empty">No photos.</div>';
+        }
+      };
+      photo.addEventListener("error", removeFailed, { once: true });
+      if (photo.complete && !photo.naturalWidth) removeFailed();
+    }
+  }
 }

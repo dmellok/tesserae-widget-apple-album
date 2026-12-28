@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import threading
 import time
 from pathlib import Path
 from unittest.mock import patch
@@ -114,6 +115,7 @@ def test_any_is_the_default_and_auto_is_offered() -> None:
         "portrait",
         "landscape",
         "square",
+        "splitview",
     ]
 
 
@@ -201,3 +203,200 @@ def test_an_unset_orientation_is_any_in_a_render_and_in_lineups(tmp_path) -> Non
         with patch("urllib.request.urlopen", side_effect=_no_network):
             keys = {i["key"] for i in server.lineup_items({"album": LINK}, ctx=listing)}
         assert keys == everything
+
+
+def test_split_view_controls_follow_orientation() -> None:
+    manifest = json.loads((Path(__file__).resolve().parents[1] / "plugin.json").read_text())
+    opts = {o["name"]: o for o in manifest["cell_options"]}
+    assert opts["scale"]["default"] == "fill"
+    assert opts["mode"]["default"] == "random"
+    for key in ("pair_gap", "pair_divider"):
+        assert opts[key]["advanced"] and opts[key]["show_if"] == {"orientation": "splitview"}
+    assert [opts["pair_gap"][key] for key in ("min", "default", "max")] == [0, 2, 100]
+    assert opts["pair_divider"]["default"] == "background"
+    assert [c["value"] for c in opts["pair_divider"]["choices"]] == ["background", "white", "black"]
+
+
+def test_split_pairs_in_both_directions_and_lists_the_whole_album(tmp_path) -> None:
+    server = _load_server()
+    photos = [*MIXED, _photo("P2", 600, 800), _photo("L2", 800, 600)]
+    _seed(server, tmp_path, photos)
+    opts = {"orientation": "splitview"}
+    for ctx, first, layout, second in [
+        (WIDE, 1, "row", 3),
+        (TALL, 0, "column", 4),
+        ({"panel_w": 800, "panel_h": 480}, 1, "row", 3),
+    ]:
+        with patch.object(server.random, "choice", side_effect=[photos[first], photos[second]]):
+            out = _fetch(server, tmp_path, opts, **ctx)
+        assert out["pair_layout"] == layout and out["pair_gap"] == 2
+        assert out["url"] == photos[first]["url"] and out["pair_mate_url"] == photos[second]["url"]
+        assert out["count"] == len(photos)
+    assert server.lineup_item_count(
+        {"album": LINK, **opts}, ctx={"data_dir": str(tmp_path), **WIDE}
+    ) == len(photos)
+
+
+def test_split_requires_two_distinct_opposite_photos(tmp_path) -> None:
+    server = _load_server()
+    first = MIXED[1]
+    mate = _photo("P2", 600, 800)
+    for ctx, photos in [
+        (WIDE, [first]),
+        (WIDE, [first, first, *MIXED]),
+        (WIDE, [first, {**mate, "master": first["master"]}]),
+        (WIDE, [first, {**mate, "width": None}]),
+        (WIDE, [first, {**mate, "guid": ""}]),
+        (TALL, [first, mate]),
+        (WIDE, [MIXED[2], first, mate]),
+        ({"cell_w": 500, "cell_h": 500}, [first, mate]),
+        ({"cell_w": "?", "cell_h": 800}, [first, mate]),
+    ]:
+        _seed(server, tmp_path, photos)
+        with patch.object(server.random, "choice", side_effect=lambda pool: pool[0]):
+            out = _fetch(server, tmp_path, {"orientation": "splitview"}, **ctx)
+        assert out["url"] == photos[0]["url"] and "pair_mate_url" not in out
+
+
+def test_split_preserves_pins_and_sequential_rotation(tmp_path) -> None:
+    server = _load_server()
+    _seed(server, tmp_path, [MIXED[1], _photo("P2", 1200, 1600)])
+    opts = {"orientation": "splitview"}
+    for pinned in ({"pinned_asset": "P2"}, {"pinned_asset": "P2", "mode": "sequential"}):
+        out = _fetch(server, tmp_path, {**opts, **pinned}, **WIDE)
+        assert out["guid"] == "P2" and "pair_mate_url" not in out
+    assert not list(tmp_path.glob(".seq_idx_*"))
+    for shape, expected in (("splitview", "P1"), ("any", "P2"), ("splitview", "P1")):
+        out = _fetch(server, tmp_path, {"orientation": shape, "mode": "sequential"}, **WIDE)
+        assert out["guid"] == expected and "pair_mate_url" not in out
+
+
+def test_split_legacy_album_requests_one_signed_url_per_pane(tmp_path) -> None:
+    server = _load_server()
+    photos = [MIXED[1], _photo("P2", 600, 800)]
+    manifest = {"base": "https://example.invalid/", "photos": photos}
+    with (
+        patch.object(server, "_load_manifest", return_value=manifest),
+        patch.object(server, "_asset_url_for", side_effect=lambda *a, **kw: a[2]["url"]) as resolve,
+    ):
+        for ctx, gap, target in [
+            (WIDE, 0, (400, 480)),
+            (WIDE, 17, (392, 480)),
+            ({"cell_w": 120, "cell_h": 100}, 100, (30, 100)),
+        ]:
+            resolve.reset_mock()
+            out = _fetch(server, tmp_path, {"orientation": "splitview", "pair_gap": gap}, **ctx)
+            assert out["url"] != out["pair_mate_url"]
+            assert [call.args[-1] for call in resolve.call_args_list] == [target, target]
+
+
+def test_split_falls_back_if_the_second_lookup_times_out(tmp_path) -> None:
+    server = _load_server()
+    _seed(server, tmp_path, [MIXED[1], {**_photo("P2", 600, 800), "url_expires": 0}])
+    with (
+        patch.object(server.random, "choice", side_effect=lambda pool: pool[0]),
+        patch("urllib.request.urlopen", side_effect=TimeoutError) as lookup,
+    ):
+        out = server.fetch(
+            {"album": LINK, "orientation": "splitview"}, {}, ctx={"data_dir": str(tmp_path), **WIDE}
+        )
+    assert out["url"] == MIXED[1]["url"] and "pair_mate_url" not in out
+    assert lookup.call_count == 1 and 0 < lookup.call_args.kwargs["timeout"] <= 2
+    assert server._MATE_DEADLINE.get() is None
+
+
+def test_split_discards_duplicates_and_expired_links(tmp_path) -> None:
+    server = _load_server()
+    _seed(server, tmp_path, [MIXED[1], _photo("P2", 1200, 1600)])
+    with patch.object(server.random, "choice", side_effect=lambda pool: pool[0]):
+        for result in (None, MIXED[1]["url"], server.AlbumError("gone"), TimeoutError()):
+            for retry in ("full", TimeoutError()):
+                with patch.object(
+                    server, "_ck_asset_url_for", side_effect=[MIXED[1]["url"], None, result, None, retry]
+                ) as resolve:
+                    out = _fetch(server, tmp_path, {"orientation": "splitview"}, **WIDE)
+                assert resolve.call_args.args[-1] == (800, 480)
+                assert out["url"] == ("full" if retry == "full" else MIXED[1]["url"])
+                assert "pair_mate_url" not in out
+
+
+def test_split_uses_surviving_photo_and_its_caption(tmp_path) -> None:
+    server = _load_server()
+    mate = {**_photo("P2", 1200, 1600), "dateCreated": "2025-01-01"}
+    _seed(server, tmp_path, [MIXED[1], mate])
+    with patch.object(server.random, "choice", side_effect=lambda pool: pool[0]):
+        for result in (None, server.AlbumError("removed"), TimeoutError()):
+            with patch.object(server, "_ck_asset_url_for", side_effect=[result, mate["url"]]) as resolve:
+                out = _fetch(server, tmp_path, {"orientation": "splitview"}, **WIDE)
+            assert resolve.call_args.args[-1] == (800, 480)
+            assert out["url"] == mate["url"] and "pair_mate_url" not in out
+            assert out["guid"] == mate["guid"] and out["date"] == mate["dateCreated"]
+
+
+def test_split_bounds_wait_and_workers_during_a_stalled_read(tmp_path) -> None:
+    server = _load_server()
+    server.MATE_WAIT_S = 0.1
+    server.MATE_WORKERS = 1
+    release = threading.Event()
+    started = threading.Event()
+
+    def stalled_read():
+        started.set()
+        release.wait(3)
+        raise TimeoutError
+
+    with (
+        patch.object(server.random, "choice", side_effect=lambda pool: pool[0]),
+        patch("urllib.request.urlopen") as lookup,
+    ):
+        lookup.return_value.__enter__.return_value.read.side_effect = stalled_read
+        try:
+            for guid in ("P2", "P3"):
+                _seed(server, tmp_path, [MIXED[1], {**_photo(guid, 600, 800), "url_expires": 0}])
+                start = time.monotonic()
+                out = server.fetch(
+                    {"album": LINK, "orientation": "splitview"},
+                    {},
+                    ctx={"data_dir": str(tmp_path), **WIDE},
+                )
+                assert time.monotonic() - start < 1
+                assert started.is_set()
+                assert out["url"] == MIXED[1]["url"] and "pair_mate_url" not in out
+            assert lookup.call_count == 1
+        finally:
+            release.set()
+
+
+def test_split_keeps_cached_mate_even_if_upgrade_stalls_or_workers_are_busy(tmp_path) -> None:
+    server = _load_server()
+    first = {**MIXED[1], "url_expires": 0}
+    for width, height, workers in [(450, 600, 4), (450, 600, 0), (1200, 1600, 0)]:
+        mate = _photo("P2", width, height)
+        server.MATE_WORKERS = workers
+        _seed(server, tmp_path, [first, mate])
+        with (
+            patch.object(server.random, "choice", side_effect=lambda pool: pool[0]),
+            patch.object(server, "_ck_call", side_effect=TimeoutError) as lookup,
+        ):
+            out = _fetch(server, tmp_path, {"orientation": "splitview"}, **WIDE)
+        assert out["url"] == mate["url"] and out["guid"] == mate["guid"]
+        assert lookup.call_count == (2 if workers else 1)
+
+
+def test_split_only_discards_cached_survivor_on_confirmed_removal(tmp_path) -> None:
+    server = _load_server()
+    small = _photo("P2", 450, 600)
+    expired = {**MIXED[1], "url_expires": 0}
+    for code in ("NOT_FOUND", "SERVICE_UNAVAILABLE", None):
+        records = [{"recordName": small["master"], "serverErrorCode": code}] if code else []
+        for photos in ([expired, small], [small, expired]):
+            _seed(server, tmp_path, photos)
+            with (
+                patch.object(server.random, "choice", side_effect=lambda pool: pool[0]),
+                patch.object(server, "_ck_call", return_value=(200, {"records": records})),
+            ):
+                out = _fetch(server, tmp_path, {"orientation": "splitview"}, **WIDE)
+            if code == "NOT_FOUND":
+                assert out["url"] is None and "signed URL" in out["error"]
+            else:
+                assert out["url"] == small["url"] and out["guid"] == small["guid"]
